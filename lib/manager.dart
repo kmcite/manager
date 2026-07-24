@@ -3,6 +3,43 @@ import 'dart:developer' show log;
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 
+sealed class ProviderEvents {}
+
+class ProviderCreated<T> extends ProviderEvents {
+  Type get type => T;
+}
+
+class ProviderRead extends ProviderEvents {}
+
+class ProviderInvalidated extends ProviderEvents {}
+
+class ProviderCyclicDependencyDetected extends ProviderEvents {}
+
+class ControllerProviderInitialized extends ProviderEvents {}
+
+class ProviderDisposed extends ProviderEvents {}
+
+typedef ProviderEventHandler<E extends ProviderEvents> = void Function(E event);
+
+/// implement [ProviderObserver] to observe provider events
+/// and add [on<E>(handler)] to register event handlers for your inteneded event types
+abstract class ProviderObserver {
+  final handlers = <Type, List<ProviderEventHandler>>{};
+
+  void on<E extends ProviderEvents>(ProviderEventHandler<E> handler) {
+    handlers.putIfAbsent(E, () => []).add((e) => handler(e as E));
+  }
+
+  void call<E extends ProviderEvents>(E event) {
+    final eventHandlers = handlers[event];
+    if (eventHandlers != null) {
+      for (final handler in eventHandlers) {
+        handler(event);
+      }
+    }
+  }
+}
+
 /// ===============================================================
 /// 🌍 GLOBAL CONTAINER
 /// ===============================================================
@@ -10,6 +47,7 @@ import 'package:flutter/material.dart';
 final ProviderContainer providerContainer = ProviderContainer();
 
 final class ProviderContainer {
+  ProviderObserver? observer;
   final Map<Provider<Object>, Object> _instances = {};
 
   late final ServiceRef service = _ServiceRef(this);
@@ -22,18 +60,21 @@ final class ProviderContainer {
     if (existing != null) {
       if (kDebugMode) {
         log('🟢 -> READING', name: '$T');
+        observer?.call(ProviderRead());
       }
       return existing as T;
     }
 
     if (kDebugMode) {
       log('🟢 -> CREATED', name: '$T');
+      observer?.call(ProviderCreated());
     }
 
     final created = provider._create(this);
 
     if (created is Controller) {
       created.init();
+      observer?.call(ControllerProviderInitialized());
     }
 
     _instances[provider] = created;
@@ -44,6 +85,7 @@ final class ProviderContainer {
     for (final instance in _instances.values) {
       switch (instance) {
         case Controller():
+          observer?.call(ProviderDisposed());
           instance.dispose();
       }
     }
