@@ -2,13 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:manager/manager.dart';
 
 void main() {
-  providerContainer.observer = LoggingObserver();
-  runApp(const MyApp());
+  runApp(ProviderScope(child: const MyApp()));
 }
 
-final countProvider = controllerProvider((ref) => CountController());
+final countProvider = provider((ref) => CountController());
 
-class CountController extends Controller with ChangeNotifier {
+class CountController with ChangeNotifier {
+  
   int _count = 0;
 
   int get count => _count;
@@ -18,22 +18,8 @@ class CountController extends Controller with ChangeNotifier {
     notifyListeners();
   }
 
-  @override
-  void init() {
-    print('HELLO FROM COUNT CONTROLLER');
-  }
 }
 
-class LoggingObserver extends ProviderObserver {
-  LoggingObserver() {
-    on<ProviderCreated>((event) {
-      print('ProviderCreated: ${event.type}');
-    });
-    on<ControllerProviderInitialized>((event) {
-      print('ControllerProviderInitialized');
-    });
-  }
-}
 
 class MyApp extends StatelessWidget {
   const MyApp({super.key});
@@ -43,15 +29,14 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorScheme: .fromSeed(seedColor: Colors.deepPurple)),
-      home: MyHomePage(listenable: use(countProvider)),
+      home: MyHomePage(listenable: context(countProvider)),
     );
   }
 }
 
-class MyHomePage extends AnimatedWidget {
-  @override
+class MyHomePage extends StatelessWidget {
   final CountController listenable;
-  const MyHomePage({super.key, required this.listenable}) : super(listenable: listenable);
+  const MyHomePage({super.key, required this.listenable});
 
   @override
   Widget build(BuildContext context) {
