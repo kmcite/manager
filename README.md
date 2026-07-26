@@ -1,55 +1,206 @@
 # Manager
 
-A lightweight dependency injection library for Flutter.
+Reactive dependency injection with built-in caching for Flutter.
 
-Manager is **not** a state management package. Its only responsibility is constructing and providing your application's dependencies.
+One concept — a `provider` — covers your entire object graph:
 
-It works with any reactive solution, including:
+```dart
+final api     = provider((ref) => Api());                    // singleton
+final counter = provider((ref) => CounterController());      // reactive
+final user    = provider.async((ref) => ref(api).me(),
+                    ttl: Duration(minutes: 5));              // cached async
+final post    = provider.asyncFamily((ref, int id) =>
+                    ref(api).post(id));                      // per-argument
+```
 
-- Signals
-- Streams
-- ValueNotifier
-- ChangeNotifier
-- Bloc
-- Cubit
-- RxDart
-- Your own state management solution
-
-Manager simply builds your object graph and keeps architectural boundaries clear.
+No code generation. No reflection. No runtime registration. No wrapper
+types. One file.
 
 ---
 
-# Philosophy
+## Why Manager?
 
-Manager follows a few simple principles.
+Most Flutter stacks glue together three packages: a DI container, a state
+management layer, and a query/cache client. Manager is one small library
+that does the intersection elegantly:
 
-- Dependency Injection only.
-- Lazy singleton providers.
-- Constructor dependency injection.
-- Explicit dependencies.
-- No code generation.
-- No reflection.
-- No runtime registration.
-- Framework-independent business logic.
-- Compile-time architectural boundaries.
+- **DI**: lazy singletons, constructor injection, cycle detection with a
+  readable resolution path, observer hooks.
+- **Reactivity without wrappers**: if a provider creates a `Listenable`
+  (`ChangeNotifier`, `ValueNotifier`, your own), every `notifyListeners()`
+  reaches its watchers automatically. Plain values stay plain.
+- **Caching built in**: TTL expiry, stale-while-revalidate, per-argument
+  families, manual `invalidate`/`refresh`/`evict` — no separate query
+  package.
+- **Sync and async, same API**: `context(p)` gives you the value; for async
+  providers it gives an `AsyncValue<T>` with `loading / data / error`
+  states that carry the previous value across refetches.
 
 ---
 
-# Architecture
+## Install
 
-Manager encourages a simple layered architecture.
-
-```
-Controller
-      │
-      ▼
-Repository
-      │
-      ▼
-Service
+```yaml
+dependencies:
+  manager:
 ```
 
-Dependencies always flow downward.
+Wrap your app once:
+
+```dart
+void main() {
+  runApp(ProviderScope(child: const MyApp()));
+}
+```
+
+---
+
+## Reading providers
+
+Everything is callable — the API reads like plain function application.
+
+```dart
+// In widgets
+final counter = context(counterProvider);   // watch: rebuilds on change
+final api     = context.get(apiProvider);   // read once, no rebuilds
+
+// In other providers
+final repo = provider((ref) => Repo(ref(api)));     // watch dependency
+final peek = provider((ref) => ref.get(other));     // untracked read
+
+// In tests — no widgets needed
+final container = ProviderContainer();
+expect(container(counterProvider).count, 0);
+```
+
+`context(p)` subscribes the widget exactly once (idempotent per build) and
+rebuilds it on every change — including internal `notifyListeners()` calls.
+
+---
+
+## Async + caching
+
+```dart
+final quoteProvider = provider.async(
+  (ref) => ref(apiProvider).fetchQuote(),
+  ttl: const Duration(seconds: 30),        // fresh for 30s
+  staleWhileRevalidate: true,              // default
+);
+```
+
+```dart
+final quote = context(quoteProvider);      // AsyncValue<String>
+
+quote.when(
+  data:    (text)  => Text(text),
+  loading: ()      => const CircularProgressIndicator(),
+  error:   (e, st) => Text('$e'),
+);
+```
+
+Cache semantics:
+
+- **TTL**: after `ttl` the value expires. Watched providers refetch
+  immediately; unwatched ones refetch lazily on next read.
+- **Stale-while-revalidate** (default): an expired or invalidated value
+  keeps being served as `AsyncData(value, isRefreshing: true)` while the
+  refetch runs — the UI never flashes a spinner over data it already has.
+  Set `staleWhileRevalidate: false` to get `AsyncLoading(previous: ...)`
+  instead.
+- **Errors keep data**: `AsyncError` carries the last good value in
+  `valueOrNull`, so a failed refresh doesn't blank your screen.
+
+Awaiting instead of watching:
+
+```dart
+// Inside another provider
+final profile = provider.async((ref) async {
+  final user = await ref.future(userProvider);
+  return ref(api).profileOf(user.id);
+});
+
+// In a callback
+final user = await context.future(userProvider);
+```
+
+---
+
+## Families (parameterized providers)
+
+One definition, one cached instance per argument. Arguments are compared
+with `==`, so records make great compound keys.
+
+```dart
+final postProvider = provider.asyncFamily(
+  (ref, int id) => ref(api).fetchPost(id),
+  ttl: const Duration(minutes: 1),
+);
+
+final post = context(postProvider(42));    // AsyncValue<Post> for id 42
+```
+
+---
+
+## Invalidation
+
+```dart
+context.invalidate(quoteProvider);   // expire one provider
+context.invalidate(postProvider);    // expire every built family instance
+context.refresh(quoteProvider);      // re-create right now, get new value
+
+// Container-level (tests, controllers via ref.invalidate):
+container.evict(postProvider);       // dispose & forget entirely
+```
+
+---
+
+## Lifecycle
+
+```dart
+final socket = provider((ref) {
+  final s = Socket.connect(ref(config).url);
+  ref.onDispose(s.close);             // runs before re-creation & on dispose
+  return s;
+});
+```
+
+`ChangeNotifier`s created by providers are disposed automatically.
+
+---
+
+## Observability
+
+```dart
+class Logging extends ProviderObserver {
+  @override
+  void didCreateProvider(ProviderBase p, Object? value) => log('create $p');
+  @override
+  void didUpdateProvider(ProviderBase p, Object? prev, Object? next) =>
+      log('update $p -> $next');
+}
+
+ProviderScope(observer: Logging(), child: app);
+```
+
+Circular dependencies fail fast with the full resolution path:
+
+```
+CircularDependencyException: circular dependency detected!
+  Resolution path: Provider<A> -> Provider<B> -> Provider<A>
+```
+
+---
+
+## Architecture
+
+Manager encourages a simple layered graph — dependencies flow downward:
+
+```
+Widget ──watch──▶ Controller (Listenable)
+                      │
+                      ▼
+                  Repository ──▶ Service
+```
 
 | Layer      | May depend on |
 | ---------- | ------------- |
@@ -57,456 +208,21 @@ Dependencies always flow downward.
 | Repository | Service       |
 | Service    | Nothing       |
 
-Widgets only access Controller objects.
-
-This prevents circular dependencies and keeps responsibilities well separated.
-
 ---
 
-# Installation
-
-```yaml
-dependencies:
-    manager:
-```
-
----
-
-# ProviderScope
-
-Wrap your application once.
-
-```dart
-void main() {
-  runApp(
-    const ProviderScope(
-      child: MyApp(),
-    ),
-  );
-}
-```
-
----
-
-# Services
-
-Services represent infrastructure.
-
-Examples include:
-
-- HTTP
-- Database
-- SharedPreferences
-- Secure Storage
-- File System
-- Analytics
-- Logging
-
-```dart
-class ApiService extends Service {
-  const ApiService();
-
-  String username() {
-    return "John";
-  }
-}
-```
-
-Create its provider.
-
-```dart
-final apiServiceProvider =
-    service(() => const ApiService());
-```
-
----
-
-# Repositories
-
-Repositories contain business logic.
-
-They consume Services.
-
-```dart
-class UserRepository extends Repository {
-  const UserRepository(this.api);
-
-  final ApiService api;
-
-  String username() {
-    return api.username();
-  }
-}
-```
-
-Provide dependencies through the provider.
-
-```dart
-final userRepositoryProvider = repository(
-  (ref) => UserRepository(
-    ref(apiServiceProvider),
-  ),
-);
-```
-
----
-
-# Controllers
-
-Controller objects prepare data for the UI.
-
-They consume Repositories.
-
-```dart
-class HomeController extends Controller {
-  const HomeController(this.repository);
-
-  final UserRepository repository;
-
-  String get username => repository.username();
-}
-```
-
-Provider:
-
-```dart
-final homeControllerProvider = controller(
-  (ref) => HomeController(
-    ref(userRepositoryProvider),
-  ),
-);
-```
-
----
-
-# Using a Controller
-
-Widgets only consume Controller providers.
-
-```dart
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final controller =
-        context.use(homeControllerProvider);
-
-    return Text(
-      controller.username,
-    );
-  }
-}
-```
-
-Repositories and Services remain outside the UI.
-
----
-
-# Complete Example
-
-```dart
-//
-// SERVICE
-//
-
-class ApiService extends Service {
-  const ApiService();
-
-  String username() => "John";
-}
-
-final apiServiceProvider =
-    serviceProvider(() => const ApiService());
-
-//
-// REPOSITORY
-//
-
-class UserRepository extends Repository {
-  const UserRepository(this.api);
-
-  final ApiService api;
-
-  String username() {
-    return api.username();
-  }
-}
-
-final userRepositoryProvider = repositoryProvider(
-  (ref) => UserRepository(
-    ref(apiServiceProvider),
-  ),
-);
-
-//
-// PRESENTATION
-//
-
-class HomePresentation extends Presentation {
-  const HomePresentation(this.repository);
-
-  final UserRepository repository;
-
-  String get username => repository.username();
-}
-
-final homePresentationProvider = presentationProvider(
-  (ref) => HomePresentation(
-    ref(userRepositoryProvider),
-  ),
-);
-
-//
-// APP
-//
-
-void main() {
-  runApp(
-    const ProviderScope(
-      child: MyApp(),
-    ),
-  );
-}
-
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return const MaterialApp(
-      home: HomePage(),
-    );
-  }
-}
-
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final presentation =
-        context.use(homePresentationProvider);
-
-    return Scaffold(
-      body: Center(
-        child: Text(
-          presentation.username,
-        ),
-      ),
-    );
-  }
-}
-```
-
----
-
-# Constructor Injection
-
-Manager supports two styles of dependency injection.
-
-Both are valid.
-
-## Preferred
-
-Declare every dependency as a constructor parameter.
-
-```dart
-class UserRepository extends Repository {
-  const UserRepository(
-    this.api,
-    this.storage,
-  );
-
-  final ApiService api;
-  final StorageService storage;
-}
-```
-
-Provide dependencies in one place.
-
-```dart
-final userRepositoryProvider = repositoryProvider(
-  (ref) => UserRepository(
-    ref(apiProvider),
-    ref(storageProvider),
-  ),
-);
-```
-
-This has several advantages.
-
-- Dependencies are immediately visible.
-- Classes are plain Dart objects.
-- Business logic has no dependency on Manager.
-- Objects are trivial to construct in tests.
-- Constructors document exactly what the class needs.
-- Providers become the application's composition root.
-
-This is the recommended approach.
-
----
-
-## Alternative
-
-Manager also allows passing `Ref` objects into constructors.
-
-```dart
-class UserRepository extends Repository {
-  UserRepository(ServiceRef ref)
-      : api = ref(apiProvider),
-        storage = ref(storageProvider);
-
-  final ApiService api;
-  final StorageService storage;
-}
-```
-
-Provider:
-
-```dart
-final userRepositoryProvider =
-    repositoryProvider(
-      (ref) => UserRepository(ref),
-    );
-```
-
-This is useful when preferred by the project or when constructing very large object graphs.
-
-However, constructor dependency injection keeps dependencies explicit and is generally recommended.
-
----
-
-# State Management
-
-Manager intentionally does not provide state management.
-
-Instead, use whichever approach best fits your application.
-
-```text
-Manager
-        │
-        ├── Signals
-        ├── Streams
-        ├── ValueNotifier
-        ├── ChangeNotifier
-        ├── Bloc
-        ├── Cubit
-        ├── RxDart
-        └── Custom Solutions
-```
-
-A Presentation object can expose state using any mechanism.
-
-```dart
-class HomePresentation extends Presentation {
-  HomePresentation(this.repository);
-
-  final UserRepository repository;
-
-  final counter = ValueNotifier(0);
-}
-```
-
-Or
-
-```dart
-class HomePresentation extends Presentation {
-  HomePresentation(this.repository);
-
-  final UserRepository repository;
-
-  final counter = Signal(0);
-}
-```
-
-Or
-
-```dart
-class HomePresentation extends Presentation {
-  HomePresentation(this.repository);
-
-  final UserRepository repository;
-
-  final counter = StreamController<int>.broadcast();
-}
-```
-
-Manager does not impose a reactive model.
-
----
-
-# Provider Lifecycle
-
-Every provider is:
-
-- Lazy
-- Cached
-- Singleton within a ProviderScope
-
-Objects are created only when first requested.
-
-Subsequent requests return the existing instance.
-
-```
-First use
-      │
-      ▼
-Create object
-      │
-      ▼
-Cache instance
-      │
-      ▼
-Reuse instance
-```
-
----
-
-# Dependency Rules
-
-Allowed
-
-```
-Presentation
-        │
-        ▼
-Repository
-        │
-        ▼
-Service
-```
-
-Not allowed
-
-```
-Presentation → Presentation
-
-Presentation → Service
-
-Repository → Repository
-
-Service → Repository
-
-Service → Presentation
-
-Service → Service
-```
-
-Keeping dependencies flowing in one direction makes applications easier to understand, maintain, and test.
-
----
-
-# Public API
-
-```dart
-serviceProvider(...)
-repositoryProvider(...)
-presentationProvider(...)
-
-ProviderScope(...)
-
-context.use(...)
-```
-
-Manager intentionally keeps its API small so that the architecture stays simple and the dependency graph remains explicit.
+## API at a glance
+
+| | |
+| --- | --- |
+| `provider((ref) => T)` | lazy singleton, auto-reactive if `Listenable` |
+| `provider.async((ref) => Future<T>)` | cached async, `AsyncValue<T>` |
+| `provider.family((ref, A) => T)` | instance per argument |
+| `provider.asyncFamily((ref, A) => Future<T>)` | cache entry per argument |
+| `context(p)` / `ref(p)` | watch |
+| `context.get(p)` / `ref.get(p)` | read once |
+| `context.future(p)` / `ref.future(p)` | await async data |
+| `context.invalidate(p)` | expire (provider or family) |
+| `context.refresh(p)` | re-create now |
+| `container.evict(p)` | dispose & forget |
+| `ref.onDispose(cb)` | cleanup hook |
+| `ref.listen(p, cb)` | manual subscription |

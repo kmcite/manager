@@ -1,4 +1,6 @@
 import 'dart:developer';
+import 'dart:math' show Random;
+
 import 'package:flutter/material.dart';
 import 'package:manager/manager.dart';
 
@@ -11,94 +13,151 @@ void main() {
   );
 }
 
+// =============================================================================
+// PROVIDERS — the whole app graph, four flavors, one API
+// =============================================================================
+
+// 1. Plain singleton (DI only, nothing reactive).
+final apiProvider = provider((ref) => FakeApi());
+
+// 2. Reactive controller — any Listenable auto-wires, no wrapper types.
+final counterProvider = provider((ref) => CounterController(ref(apiProvider)));
+
+// 3. Async + cache: TTL 10s, stale-while-revalidate on by default.
+final quoteProvider = provider.async(
+  (ref) => ref(apiProvider).fetchQuote(),
+  ttl: const Duration(seconds: 10),
+  name: 'quote',
+);
+
+// 4. Async family: one cache entry per argument.
+final userProvider = provider.asyncFamily(
+  (ref, int id) => ref(apiProvider).fetchUser(id),
+  ttl: const Duration(minutes: 1),
+  name: 'user',
+);
+
+// =============================================================================
+// SERVICES & CONTROLLERS
+// =============================================================================
+
+final class FakeApi {
+  final _random = Random();
+
+  static const _quotes = [
+    'Simplicity is the ultimate sophistication.',
+    'Make it work, make it right, make it fast.',
+    'Talk is cheap. Show me the code.',
+    'Deleted code is debugged code.',
+  ];
+
+  Future<String> fetchQuote() async {
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    return _quotes[_random.nextInt(_quotes.length)];
+  }
+
+  Future<String> fetchUser(int id) async {
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    return 'User #$id';
+  }
+}
+
+final class CounterController extends ChangeNotifier {
+  final FakeApi api;
+  int count = 0;
+
+  CounterController(this.api);
+
+  void increment() {
+    count++;
+    notifyListeners();
+  }
+}
+
+// =============================================================================
+// UI
+// =============================================================================
+
 class ManagerApp extends StatelessWidget {
   const ManagerApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final counter = context(counterProvider);
+    final counter = context(counterProvider); // reactive controller
+    final quote = context(quoteProvider); // AsyncValue<String>
+    final user = context(userProvider(counter.count % 3)); // family
+
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       home: Scaffold(
+        appBar: AppBar(title: const Text('manager — DI + cache demo')),
         body: Center(
-          child: Text(
-            'Count: ${counter.count}',
-            style: const TextStyle(fontSize: 28),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Text(
+                'Count: ${counter.count}',
+                style: const TextStyle(fontSize: 28),
+              ),
+              const SizedBox(height: 24),
+              quote.when(
+                data: (text) => Column(
+                  children: [
+                    Text(text, textAlign: TextAlign.center),
+                    if (quote.isRefreshing)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                  ],
+                ),
+                loading: () => const CircularProgressIndicator(),
+                error: (e, _) => Text('Oops: $e'),
+              ),
+              const SizedBox(height: 24),
+              Text(user.valueOrNull ?? 'loading user...'),
+              const SizedBox(height: 24),
+              TextButton(
+                onPressed: () => context.invalidate(quoteProvider),
+                child: const Text('Refresh quote'),
+              ),
+            ],
           ),
         ),
-        floatingActionButton: counter.loading
-            ? CircularProgressIndicator()
-            : FloatingActionButton(
-                onPressed: () => counter.increment(),
-                child: const Icon(Icons.add),
-              ),
+        floatingActionButton: FloatingActionButton(
+          onPressed: () => context.get(counterProvider).increment(),
+          child: const Icon(Icons.add),
+        ),
       ),
     );
   }
 }
 
-final databaseProvider = provider((ref) => Database());
-
-final class Database {
-  int value = 0;
-  int get() => value;
-  void set(int value) => this.value = value;
-}
-
-final counterRepositoryProvider = provider(
-  (ref) => CounterRepository(ref(databaseProvider)),
-);
-
-class Live {}
-
-class Loading extends Live {}
-
-class Count extends Live {}
-
-final class CounterRepository {
-  final Database database;
-  const CounterRepository(this.database);
-  int getCounter() => database.get();
-  void setCounter(int value) => database.set(value);
-}
-
-final counterProvider = provider(
-  (ref) => CounterProvider(ref(counterRepositoryProvider)),
-);
-
-class CounterProvider extends ChangeNotifier {
-  int count = 50;
-  bool loading = false;
-  final CounterRepository counterRepository;
-
-  CounterProvider(this.counterRepository) {}
-
-  watch<T>(Stream<T> listenTo) {}
-
-  void increment() {
-    count++;
-    counterRepository.setCounter(count);
-    notifyListeners(); // Safe notification without disposal!
-  }
-}
+// =============================================================================
+// OBSERVER
+// =============================================================================
 
 class LoggingObserver extends ProviderObserver {
   @override
-  void didCreateProvider(Provider provider, Object? value) {
-    log('[Provider][Create][${provider.type}][$value]');
-  }
-
-  @override
-  void didDisposeProvider(Provider<dynamic> provider) {
-    log('[P][Dispose][${provider.type}]');
+  void didCreateProvider(ProviderBase<dynamic> provider, Object? value) {
+    log('[create] $provider -> $value');
   }
 
   @override
   void didUpdateProvider(
-    Provider<dynamic> provider,
+    ProviderBase<dynamic> provider,
     Object? previousValue,
     Object? newValue,
   ) {
-    log('[P][Update][${provider.type}] -> [$newValue]');
+    log('[update] $provider -> $newValue');
+  }
+
+  @override
+  void didDisposeProvider(ProviderBase<dynamic> provider) {
+    log('[dispose] $provider');
   }
 }

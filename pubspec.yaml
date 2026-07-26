@@ -1,12 +1,15 @@
 name: manager
-description: "yet another reactive dependency injection"
+description: "Reactive dependency injection with built-in caching: sync, async, TTL, stale-while-revalidate, families. One elegant API."
 publish_to: "none"
-version: 4.0.7+1
+version: 5.0.0
 
 environment:
   sdk: ^3.12.0
 dependencies:
   flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
     sdk: flutter
 flutter:
   uses-material-design: true
