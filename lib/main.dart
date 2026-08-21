@@ -24,16 +24,14 @@ final apiProvider = provider((ref) => FakeApi());
 final counterProvider = provider((ref) => CounterController(ref(apiProvider)));
 
 // 3. Async + cache: TTL 10s, stale-while-revalidate on by default.
-final quoteProvider = provider.async(
+final quoteProvider = provider.future(
   (ref) => ref(apiProvider).fetchQuote(),
-  ttl: const Duration(seconds: 10),
   name: 'quote',
 );
 
 // 4. Async family: one cache entry per argument.
 final userProvider = provider.asyncFamily(
   (ref, int id) => ref(apiProvider).fetchUser(id),
-  ttl: const Duration(minutes: 1),
   name: 'user',
 );
 

@@ -1,19 +1,26 @@
-/// Manager — reactive dependency injection with built-in caching.
+/// Manager — reactive dependency injection with implicit tracking.
 ///
-/// One concept: a [provider]. Sync, async, parameterized (family), reactive
-/// (any [Listenable] auto-wires), cached (TTL + stale-while-revalidate),
-/// invalidatable. No code generation, no reflection, no runtime registration.
+/// One concept: a [provider]. Inert singletons, mutable state, futures,
+/// streams, and per-argument families. Widgets and providers are the same
+/// kind of node: both are a [Ref], so inside a consumer's `build` the
+/// `context` *is* the ref.
+///
+/// Reactivity has exactly one source: [StateProvider], written through
+/// `ref.set` / `ref.mutate`. Nothing else notifies on its own.
+///
+/// No code generation, no reflection, no runtime registration.
 library;
 
 import 'dart:async';
 
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
 // =============================================================================
 // ASYNC VALUE
 // =============================================================================
 
-/// The state of an [AsyncProvider]: loading, data, or error.
+/// The state of an async provider: loading, data, or error.
 ///
 /// Stale-while-revalidate and refetches carry the previous value, so
 /// [valueOrNull] stays available while new data is in flight.
@@ -28,8 +35,8 @@ sealed class AsyncValue<T> {
   const factory AsyncValue.error(Object error, StackTrace stackTrace) =
       AsyncError<T>;
 
-  /// The current value, falling back to the previous value during a
-  /// refetch or after an error. `null` if no value has ever been produced.
+  /// The current value, falling back to the previous value during a refetch
+  /// or after an error. `null` if no value has ever been produced.
   T? get valueOrNull;
 
   bool get isLoading => this is AsyncLoading<T>;
@@ -200,23 +207,39 @@ abstract class ProviderObserver {
 }
 
 // =============================================================================
-// REF
+// REF — implemented by provider elements AND consumer widget elements
 // =============================================================================
 
-/// Handle passed to a provider's creation body.
+/// A node in the graph. Provider creation bodies get one; so does every
+/// [ConsumerWidget] / [ProviderConsumer] / [ConsumerStatefulWidget] build,
+/// where `context` *is* the ref.
 abstract interface class Ref {
-  /// Watch [target]: returns its value and re-creates *this* provider
-  /// whenever [target] changes. `ref(other)` reads as a plain call.
+  /// The container this node resolves against.
+  ProviderContainer get container;
+
+  /// Watch [target]: returns its value and re-runs *this* node whenever it
+  /// changes. Reads as a plain call: `ref(other)` / `context(other)`.
   T call<T>(ProviderBase<T> target);
 
   /// Read [target] once, without creating a dependency.
   T get<T>(ProviderBase<T> target);
 
-  /// Watch an [AsyncProvider] and await its data:
-  /// `final user = await ref.future(userProvider);`
-  Future<T> future<T>(AsyncProvider<T> target);
+  /// Watch [target]'s *build identity* and await its data. Re-runs this node
+  /// when [target] is invalidated or refreshed — not on `loading -> data`.
+  ///
+  /// ```dart
+  /// final user = await ref.future(userProvider);
+  /// ```
+  Future<T> future<T>(AsyncProviderBase<T> target);
 
-  /// Listen to changes of [target]. Returns an unsubscribe function.
+  /// Write a [StateProvider]. Notifies watchers if the value differs by `==`.
+  /// Untracked — writing never creates a dependency.
+  void set<T>(StateProvider<T> target, T value);
+
+  /// Read-modify-write on a [StateProvider]. Returns the new value.
+  T mutate<T>(StateProvider<T> target, T Function(T current) transform);
+
+  /// Manual subscription. Returns an unsubscribe function you own.
   VoidCallback listen<T>(
     ProviderBase<T> target,
     void Function(T previous, T next) listener,
@@ -226,76 +249,177 @@ abstract interface class Ref {
   /// [ProviderContainer.invalidate]).
   void invalidate(Object target);
 
-  /// Register cleanup, runs before every re-creation and on dispose.
+  /// Force re-creation now and return the new value.
+  T refresh<T>(ProviderBase<T> target);
+
+  /// Register cleanup. On a provider: before every re-creation and on
+  /// dispose. On a widget: on unmount.
   void onDispose(VoidCallback callback);
+}
+
+/// Keys a subscription: the same provider can be watched by value or by
+/// build-identity ([Ref.future]) independently.
+typedef _Edge = (ProviderBase<Object?> target, bool byIdentity);
+
+/// Shared tracking machinery for provider elements and widget elements.
+/// Track during the body, prune everything not re-read afterwards.
+mixin _RefNode implements Ref {
+  final Map<_Edge, VoidCallback> _edges = {};
+  Set<_Edge>? _tracked;
+
+  @override
+  ProviderContainer get container;
+
+  /// Called when any watched dependency changes.
+  void _onDependencyChanged();
+
+  void _beginTracking() => _tracked = <_Edge>{};
+
+  void _endTracking() {
+    final tracked = _tracked;
+    _tracked = null;
+    if (tracked == null) return;
+    _edges.removeWhere((edge, unsubscribe) {
+      if (tracked.contains(edge)) return false;
+      unsubscribe();
+      return true;
+    });
+  }
+
+  void _disposeTracking() {
+    for (final unsubscribe in _edges.values) {
+      unsubscribe();
+    }
+    _edges.clear();
+    _tracked = null;
+  }
+
+  @override
+  T call<T>(ProviderBase<T> target) {
+    final edge = (target, false);
+    _tracked?.add(edge);
+    _edges.putIfAbsent(
+      edge,
+      () => container.listen<T>(target, (_, __) => _onDependencyChanged()),
+    );
+    return container.get(target);
+  }
+
+  @override
+  T get<T>(ProviderBase<T> target) => container.get(target);
+
+  @override
+  Future<T> future<T>(AsyncProviderBase<T> target) {
+    final edge = (target, true);
+    _tracked?.add(edge);
+    final element = container._element(target);
+    _edges.putIfAbsent(
+      edge,
+      () => element._addRebuildListener(_onDependencyChanged),
+    );
+    element._ensureBuilt();
+    return element._pending! as Future<T>;
+  }
+
+  @override
+  void set<T>(StateProvider<T> target, T value) => container.set(target, value);
+
+  @override
+  T mutate<T>(StateProvider<T> target, T Function(T current) transform) =>
+      container.mutate(target, transform);
+
+  @override
+  VoidCallback listen<T>(
+    ProviderBase<T> target,
+    void Function(T previous, T next) listener,
+  ) => container.listen(target, listener);
+
+  @override
+  void invalidate(Object target) => container.invalidate(target);
+
+  @override
+  T refresh<T>(ProviderBase<T> target) => container.refresh(target);
 }
 
 // =============================================================================
 // PROVIDERS
 // =============================================================================
 
-/// Base of [Provider] and [AsyncProvider]. Identity is the object itself:
-/// define providers as global `final` variables.
+/// Base of every provider. Identity is the object itself: declare providers
+/// as global `final` variables.
 sealed class ProviderBase<T> {
   final String? name;
 
-  /// How long a value stays fresh. When it expires the provider is
-  /// re-created — immediately if watched, lazily on next read otherwise.
-  final Duration? ttl;
+  const ProviderBase._({this.name});
 
-  const ProviderBase._({this.name, this.ttl});
+  T _init(_ProviderElement<T> element);
 
-  T _init(_ManagerElement<T> element);
+  /// Watch this provider from [context]: `provider(context)` is the mirror
+  /// of `context(provider)`. Same semantics — rebuilds on every change.
+  T call(BuildContext context) => context(this);
 
   @override
   String toString() => name ?? '$runtimeType#${identityHashCode(this)}';
 }
 
-/// A lazy singleton. If the created value is a [Listenable]
-/// (ChangeNotifier, ValueNotifier, ...), watchers are notified on every
-/// `notifyListeners()` automatically — no wrapper types.
+/// A lazy singleton. Created once, inert: it never notifies on its own.
+/// Watchers re-run only if it is invalidated or one of its own dependencies
+/// changes. Use [Ref.onDispose] for cleanup — nothing is disposed for you.
+///
+/// For services, repositories, clients, config.
 final class Provider<T> extends ProviderBase<T> {
   final T Function(Ref ref) _create;
 
-  const Provider._(this._create, {super.name, super.ttl}) : super._();
+  const Provider._(this._create, {super.name}) : super._();
 
   @override
-  T _init(_ManagerElement<T> element) {
-    final value = _create(element);
+  T _init(_ProviderElement<T> element) => _create(element);
+}
 
-    // Auto-reactivity: runtime capability check, not a type-level branch.
-    // Plain values (services, repositories, ints...) skip this entirely.
-    if (value is Listenable) {
-      void onChange() => element._notifySelf();
-      value.addListener(onChange);
-      element._disposeCallbacks.add(() {
-        value.removeListener(onChange);
-        if (value is ChangeNotifier) value.dispose();
-      });
-    }
-    return value;
+/// The only reactive primitive. Holds a value; writing it with [Ref.set] or
+/// [Ref.mutate] notifies watchers *without* re-running the creation body.
+///
+/// Invalidating a [StateProvider] re-runs the body and therefore resets it
+/// to its initial value.
+final class StateProvider<T> extends ProviderBase<T> {
+  final T Function(Ref ref) _create;
+
+  const StateProvider._(this._create, {super.name}) : super._();
+
+  @override
+  T _init(_ProviderElement<T> element) => _create(element);
+}
+
+/// Common base of [FutureProvider] and [StreamProvider].
+sealed class AsyncProviderBase<T> extends ProviderBase<AsyncValue<T>> {
+  /// Keep serving the previous value as `AsyncData(v, isRefreshing: true)`
+  /// while a refetch runs, instead of flashing a spinner over data the UI
+  /// already has.
+  final bool staleWhileRevalidate;
+
+  const AsyncProviderBase._({super.name, this.staleWhileRevalidate = true})
+    : super._();
+
+  AsyncValue<T> _seed(T? previous) {
+    if (previous == null) return AsyncLoading<T>();
+    return staleWhileRevalidate
+        ? AsyncData<T>(previous, isRefreshing: true)
+        : AsyncLoading<T>(previous: previous);
   }
 }
 
-/// An async, cached data source. Exposes [AsyncValue] states to watchers.
-///
-/// With [staleWhileRevalidate] (default), an expired or invalidated value
-/// keeps being served as `AsyncData(value, isRefreshing: true)` while the
-/// refetch runs in the background — the UI never flashes a spinner over
-/// data it already has.
-final class AsyncProvider<T> extends ProviderBase<AsyncValue<T>> {
+/// A one-shot async value exposed as [AsyncValue].
+final class FutureProvider<T> extends AsyncProviderBase<T> {
   final Future<T> Function(Ref ref) _fetch;
-  final bool staleWhileRevalidate;
 
-  const AsyncProvider._(
+  const FutureProvider._(
     this._fetch, {
     super.name,
-    super.ttl,
-    this.staleWhileRevalidate = true,
+    super.staleWhileRevalidate,
   }) : super._();
 
   @override
-  AsyncValue<T> _init(_ManagerElement<AsyncValue<T>> element) {
+  AsyncValue<T> _init(_ProviderElement<AsyncValue<T>> element) {
     final previous = element._stateOrNull?.valueOrNull;
     final buildId = element._buildId;
     final completer = Completer<T>();
@@ -304,25 +428,69 @@ final class AsyncProvider<T> extends ProviderBase<AsyncValue<T>> {
 
     Future<T>.sync(() => _fetch(element)).then(
       (value) {
-        completer.complete(value);
+        if (!completer.isCompleted) completer.complete(value);
         if (element._buildId != buildId || element._disposed) return;
         element._setState(AsyncData<T>(value));
       },
       onError: (Object error, StackTrace stackTrace) {
-        completer.completeError(error, stackTrace);
+        if (!completer.isCompleted) completer.completeError(error, stackTrace);
         if (element._buildId != buildId || element._disposed) return;
-        element._setState(
-          AsyncError<T>(error, stackTrace, previous: previous),
-        );
+        element._setState(AsyncError<T>(error, stackTrace, previous: previous));
       },
     );
 
-    if (previous != null) {
-      return staleWhileRevalidate
-          ? AsyncData<T>(previous, isRefreshing: true)
-          : AsyncLoading<T>(previous: previous);
-    }
-    return AsyncLoading<T>();
+    return _seed(previous);
+  }
+}
+
+/// A live async value exposed as [AsyncValue]. Every emission becomes
+/// [AsyncData]; the subscription is cancelled on re-creation and on dispose.
+final class StreamProvider<T> extends AsyncProviderBase<T> {
+  final Stream<T> Function(Ref ref) _open;
+
+  const StreamProvider._(
+    this._open, {
+    super.name,
+    super.staleWhileRevalidate,
+  }) : super._();
+
+  @override
+  AsyncValue<T> _init(_ProviderElement<AsyncValue<T>> element) {
+    final previous = element._stateOrNull?.valueOrNull;
+    final buildId = element._buildId;
+    final completer = Completer<T>();
+    completer.future.ignore();
+    element._pending = completer.future;
+
+    final subscription = _open(element).listen(
+      (value) {
+        if (!completer.isCompleted) completer.complete(value);
+        if (element._buildId != buildId || element._disposed) return;
+        element._setState(AsyncData<T>(value));
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!completer.isCompleted) completer.completeError(error, stackTrace);
+        if (element._buildId != buildId || element._disposed) return;
+        element._setState(
+          AsyncError<T>(
+            error,
+            stackTrace,
+            previous: element._stateOrNull?.valueOrNull,
+          ),
+        );
+      },
+      onDone: () {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            StateError('Stream for $this closed before emitting.'),
+            StackTrace.current,
+          );
+        }
+      },
+    );
+    element.onDispose(subscription.cancel);
+
+    return _seed(previous);
   }
 }
 
@@ -330,7 +498,7 @@ final class AsyncProvider<T> extends ProviderBase<AsyncValue<T>> {
 // FAMILIES (parameterized providers)
 // =============================================================================
 
-/// Common interface of [ProviderFamily] and [AsyncProviderFamily].
+/// Common interface of every family.
 sealed class Family {
   Iterable<ProviderBase<Object?>> get _built;
 
@@ -338,25 +506,23 @@ sealed class Family {
 }
 
 /// One definition, one cached instance per argument:
-/// `final post = provider.family((ref, int id) => PostController(id));`
-/// then `context(post(42))`. Arguments are compared with `==` — records
-/// make great multi-value keys.
+/// `final post = provider.family((ref, int id) => PostRepo(id));`
+/// then `context(post(42))`. Arguments are compared with `==` — records make
+/// good multi-value keys.
 final class ProviderFamily<T, A> implements Family {
   final T Function(Ref ref, A arg) _create;
   final String? name;
-  final Duration? ttl;
   final Map<A, Provider<T>> _instances = {};
 
-  ProviderFamily._(this._create, {this.name, this.ttl});
+  ProviderFamily._(this._create, {this.name});
 
   Provider<T> call(A arg) => _instances.putIfAbsent(
-        arg,
-        () => Provider<T>._(
-          (ref) => _create(ref, arg),
-          name: '${name ?? 'Family<$T, $A>'}($arg)',
-          ttl: ttl,
-        ),
-      );
+    arg,
+    () => Provider<T>._(
+      (ref) => _create(ref, arg),
+      name: '${name ?? 'Family<$T, $A>'}($arg)',
+    ),
+  );
 
   @override
   Iterable<ProviderBase<Object?>> get _built => _instances.values;
@@ -365,30 +531,79 @@ final class ProviderFamily<T, A> implements Family {
   void _clear() => _instances.clear();
 }
 
-/// [ProviderFamily] for async data: one cache entry per argument.
-final class AsyncProviderFamily<T, A> implements Family {
+/// [StateProvider] parameterized by argument: one writable cell per key.
+final class StateProviderFamily<T, A> implements Family {
+  final T Function(Ref ref, A arg) _create;
+  final String? name;
+  final Map<A, StateProvider<T>> _instances = {};
+
+  StateProviderFamily._(this._create, {this.name});
+
+  StateProvider<T> call(A arg) => _instances.putIfAbsent(
+    arg,
+    () => StateProvider<T>._(
+      (ref) => _create(ref, arg),
+      name: '${name ?? 'StateFamily<$T, $A>'}($arg)',
+    ),
+  );
+
+  @override
+  Iterable<ProviderBase<Object?>> get _built => _instances.values;
+
+  @override
+  void _clear() => _instances.clear();
+}
+
+/// [FutureProvider] parameterized by argument.
+final class FutureProviderFamily<T, A> implements Family {
   final Future<T> Function(Ref ref, A arg) _fetch;
   final String? name;
-  final Duration? ttl;
   final bool staleWhileRevalidate;
-  final Map<A, AsyncProvider<T>> _instances = {};
+  final Map<A, FutureProvider<T>> _instances = {};
 
-  AsyncProviderFamily._(
+  FutureProviderFamily._(
     this._fetch, {
     this.name,
-    this.ttl,
     this.staleWhileRevalidate = true,
   });
 
-  AsyncProvider<T> call(A arg) => _instances.putIfAbsent(
-        arg,
-        () => AsyncProvider<T>._(
-          (ref) => _fetch(ref, arg),
-          name: '${name ?? 'AsyncFamily<$T, $A>'}($arg)',
-          ttl: ttl,
-          staleWhileRevalidate: staleWhileRevalidate,
-        ),
-      );
+  FutureProvider<T> call(A arg) => _instances.putIfAbsent(
+    arg,
+    () => FutureProvider<T>._(
+      (ref) => _fetch(ref, arg),
+      name: '${name ?? 'AsyncFamily<$T, $A>'}($arg)',
+      staleWhileRevalidate: staleWhileRevalidate,
+    ),
+  );
+
+  @override
+  Iterable<ProviderBase<Object?>> get _built => _instances.values;
+
+  @override
+  void _clear() => _instances.clear();
+}
+
+/// [StreamProvider] parameterized by argument.
+final class StreamProviderFamily<T, A> implements Family {
+  final Stream<T> Function(Ref ref, A arg) _open;
+  final String? name;
+  final bool staleWhileRevalidate;
+  final Map<A, StreamProvider<T>> _instances = {};
+
+  StreamProviderFamily._(
+    this._open, {
+    this.name,
+    this.staleWhileRevalidate = true,
+  });
+
+  StreamProvider<T> call(A arg) => _instances.putIfAbsent(
+    arg,
+    () => StreamProvider<T>._(
+      (ref) => _open(ref, arg),
+      name: '${name ?? 'StreamFamily<$T, $A>'}($arg)',
+      staleWhileRevalidate: staleWhileRevalidate,
+    ),
+  );
 
   @override
   Iterable<ProviderBase<Object?>> get _built => _instances.values;
@@ -404,69 +619,91 @@ final class AsyncProviderFamily<T, A> implements Family {
 /// The single way to declare anything:
 ///
 /// ```dart
-/// final api     = provider((ref) => Api());                     // singleton
-/// final counter = provider((ref) => CounterController());       // reactive
-/// final user    = provider.async((ref) => ref(api).me(),
-///                     ttl: Duration(minutes: 5));               // cached
-/// final post    = provider.asyncFamily((ref, int id) =>
-///                     ref(api).post(id));                       // per-arg
+/// final api    = provider((ref) => Api());                        // inert
+/// final filter = provider.state((ref) => Filter.today());         // reactive
+/// final me     = provider.future((ref) => ref(api).me());         // async
+/// final ticks  = provider.stream((ref) => ref(api).events());     // live
+/// final post   = provider.asyncFamily((ref, int id) =>
+///                    ref(api).post(id));                          // per-arg
 /// ```
 const provider = ProviderFactory._();
 
 final class ProviderFactory {
   const ProviderFactory._();
 
-  /// A lazy singleton. Reactive automatically if it's a [Listenable].
-  Provider<T> call<T>(
-    T Function(Ref ref) create, {
-    String? name,
-    Duration? ttl,
-  }) =>
-      Provider<T>._(create, name: name, ttl: ttl);
+  /// A lazy singleton. Inert — never notifies on its own.
+  Provider<T> call<T>(T Function(Ref ref) create, {String? name}) =>
+      Provider<T>._(create, name: name);
 
-  /// An async cached value with [AsyncValue] states.
-  AsyncProvider<T> async<T>(
+  /// A mutable reactive value. The only thing that notifies on write.
+  StateProvider<T> state<T>(T Function(Ref ref) create, {String? name}) =>
+      StateProvider<T>._(create, name: name);
+
+  /// An async value with [AsyncValue] states.
+  FutureProvider<T> future<T>(
     Future<T> Function(Ref ref) fetch, {
     String? name,
-    Duration? ttl,
     bool staleWhileRevalidate = true,
-  }) =>
-      AsyncProvider<T>._(
-        fetch,
-        name: name,
-        ttl: ttl,
-        staleWhileRevalidate: staleWhileRevalidate,
-      );
+  }) => FutureProvider<T>._(
+    fetch,
+    name: name,
+    staleWhileRevalidate: staleWhileRevalidate,
+  );
+
+  /// A live async value with [AsyncValue] states.
+  StreamProvider<T> stream<T>(
+    Stream<T> Function(Ref ref) open, {
+    String? name,
+    bool staleWhileRevalidate = true,
+  }) => StreamProvider<T>._(
+    open,
+    name: name,
+    staleWhileRevalidate: staleWhileRevalidate,
+  );
 
   /// A parameterized provider: one instance cached per argument.
   ProviderFamily<T, A> family<T, A>(
     T Function(Ref ref, A arg) create, {
     String? name,
-    Duration? ttl,
-  }) =>
-      ProviderFamily<T, A>._(create, name: name, ttl: ttl);
+  }) => ProviderFamily<T, A>._(create, name: name);
+
+  /// A parameterized [StateProvider]: one writable cell per argument.
+  StateProviderFamily<T, A> stateFamily<T, A>(
+    T Function(Ref ref, A arg) create, {
+    String? name,
+  }) => StateProviderFamily<T, A>._(create, name: name);
 
   /// A parameterized async provider: one cache entry per argument.
-  AsyncProviderFamily<T, A> asyncFamily<T, A>(
+  FutureProviderFamily<T, A> asyncFamily<T, A>(
     Future<T> Function(Ref ref, A arg) fetch, {
     String? name,
-    Duration? ttl,
     bool staleWhileRevalidate = true,
-  }) =>
-      AsyncProviderFamily<T, A>._(
-        fetch,
-        name: name,
-        ttl: ttl,
-        staleWhileRevalidate: staleWhileRevalidate,
-      );
+  }) => FutureProviderFamily<T, A>._(
+    fetch,
+    name: name,
+    staleWhileRevalidate: staleWhileRevalidate,
+  );
+
+  /// A parameterized stream provider: one subscription per argument.
+  StreamProviderFamily<T, A> streamFamily<T, A>(
+    Stream<T> Function(Ref ref, A arg) open, {
+    String? name,
+    bool staleWhileRevalidate = true,
+  }) => StreamProviderFamily<T, A>._(
+    open,
+    name: name,
+    staleWhileRevalidate: staleWhileRevalidate,
+  );
 }
 
 // =============================================================================
 // INTERNAL ELEMENT
 // =============================================================================
 
-class _ManagerElement<T> implements Ref {
-  final ProviderBase<T> providerBase;
+class _ProviderElement<T> with _RefNode {
+  final ProviderBase<T> provider;
+
+  @override
   final ProviderContainer container;
 
   T? _state;
@@ -475,28 +712,25 @@ class _ManagerElement<T> implements Ref {
   bool _stale = false;
   bool _disposed = false;
   int _buildId = 0;
-  Future<dynamic>? _pending;
-  Timer? _ttlTimer;
+  Future<Object?>? _pending;
 
-  final Set<_ManagerElement<Object?>> _dependencies = {};
-  final Set<_ManagerElement<Object?>> _dependents = {};
-  final List<void Function(dynamic previous, dynamic next)> _manualListeners =
-      [];
+  final List<void Function(Object? previous, Object? next)> _listeners = [];
+  final List<VoidCallback> _rebuildListeners = [];
   final List<VoidCallback> _disposeCallbacks = [];
 
-  _ManagerElement(this.providerBase, this.container);
+  _ProviderElement(this.provider, this.container);
 
   T? get _stateOrNull => _initialized ? _state : null;
 
-  bool get _isWatched => _manualListeners.isNotEmpty || _dependents.isNotEmpty;
-
-  void _ensureBuilt() {
-    if (!_initialized || _stale) _build();
-  }
+  bool get _isWatched => _listeners.isNotEmpty || _rebuildListeners.isNotEmpty;
 
   T get value {
     _ensureBuilt();
     return _state as T;
+  }
+
+  void _ensureBuilt() {
+    if (!_initialized || _stale) _build();
   }
 
   // ---- build ---------------------------------------------------------------
@@ -504,10 +738,10 @@ class _ManagerElement<T> implements Ref {
   void _build() {
     if (_isBuilding) {
       final cycle = CircularDependencyException([
-        ...container._buildStack.map((e) => e.providerBase),
-        providerBase,
+        ...container._buildStack.map((e) => e.provider),
+        provider,
       ]);
-      container.observer?.didFailWithCycle(providerBase, cycle);
+      container.observer?.didFailWithCycle(provider, cycle);
       throw cycle;
     }
 
@@ -515,16 +749,15 @@ class _ManagerElement<T> implements Ref {
     container._buildStack.add(this);
     _buildId++;
     _stale = false;
-    _ttlTimer?.cancel();
-    _cleanupDependencies();
     _runDisposeCallbacks();
+    _beginTracking();
 
     try {
-      _state = providerBase._init(this);
+      _state = provider._init(this);
       _initialized = true;
-      container.observer?.didCreateProvider(providerBase, _state);
-      _scheduleTtl();
+      container.observer?.didCreateProvider(provider, _state);
     } finally {
+      _endTracking();
       container._buildStack.removeLast();
       _isBuilding = false;
     }
@@ -535,8 +768,11 @@ class _ManagerElement<T> implements Ref {
     final wasInitialized = _initialized;
     final old = _state;
     _build();
-    if (wasInitialized && old != _state) {
-      _notify(old as T, _state as T);
+    if (wasInitialized) {
+      for (final listener in List.of(_rebuildListeners)) {
+        listener();
+      }
+      if (old != _state) _notify(old as T, _state as T);
     }
   }
 
@@ -549,111 +785,44 @@ class _ManagerElement<T> implements Ref {
     }
   }
 
-  // ---- state & notification --------------------------------------------
+  @override
+  void _onDependencyChanged() => _rebuild();
 
-  /// Async data/error arrived for the current build.
+  // ---- state & notification ------------------------------------------------
+
+  /// New value for the *current* build: an async emission, or a write to a
+  /// [StateProvider]. Does not re-run the creation body.
   void _setState(T next) {
-    final old = _state;
-    _state = next;
-    _scheduleTtl();
-    if (old != next) _notify(old as T, next);
-  }
-
-  /// A wired [Listenable] called notifyListeners(): same instance, new
-  /// internal state. Skip re-creation, just propagate.
-  void _notifySelf() {
     if (_disposed) return;
-    container.observer?.didUpdateProvider(providerBase, _state, _state);
-    for (final listener in List.of(_manualListeners)) {
-      listener(_state, _state);
-    }
-    for (final dependent in List.of(_dependents)) {
-      dependent._rebuild();
-    }
+    final old = _state;
+    if (_initialized && old == next) return;
+    _state = next;
+    _initialized = true;
+    _notify(old as T, next);
   }
 
   void _notify(T previous, T next) {
-    container.observer?.didUpdateProvider(providerBase, previous, next);
-    for (final listener in List.of(_manualListeners)) {
+    container.observer?.didUpdateProvider(provider, previous, next);
+    for (final listener in List.of(_listeners)) {
       listener(previous, next);
     }
-    for (final dependent in List.of(_dependents)) {
-      dependent._rebuild();
-    }
   }
 
-  // ---- ttl -------------------------------------------------------------
-
-  void _scheduleTtl() {
-    _ttlTimer?.cancel();
-    final ttl = providerBase.ttl;
-    if (ttl == null || _disposed) return;
-
-    final state = _state;
-    // For async providers the clock starts when data lands, not while a
-    // fetch is in flight.
-    if (state is AsyncValue<Object?> &&
-        (state is! AsyncData<Object?> || state.isRefreshing)) {
-      return;
-    }
-    _ttlTimer = Timer(ttl, () {
-      if (_disposed) return;
-      if (_isWatched) {
-        _rebuild(); // watched: refresh now (SWR keeps serving stale data)
-      } else {
-        _stale = true; // unwatched: refresh lazily on next read
-      }
-    });
+  /// Subscribe to *re-creation* (build identity), not to value changes.
+  VoidCallback _addRebuildListener(VoidCallback listener) {
+    _rebuildListeners.add(listener);
+    return () => _rebuildListeners.remove(listener);
   }
 
-  // ---- Ref ---------------------------------------------------------------
-
-  @override
-  R call<R>(ProviderBase<R> target) {
-    final element = container._element(target);
-    element._dependents.add(this);
-    _dependencies.add(element);
-    return element.value;
-  }
-
-  @override
-  R get<R>(ProviderBase<R> target) => container.get(target);
-
-  @override
-  Future<R> future<R>(AsyncProvider<R> target) {
-    final element = container._element(target);
-    element._dependents.add(this);
-    _dependencies.add(element);
-    element._ensureBuilt();
-    return element._pending! as Future<R>;
-  }
-
-  @override
-  VoidCallback listen<R>(
-    ProviderBase<R> target,
-    void Function(R previous, R next) listener,
-  ) =>
-      container.listen(target, listener);
-
-  @override
-  void invalidate(Object target) => container.invalidate(target);
+  // ---- Ref -----------------------------------------------------------------
 
   @override
   void onDispose(VoidCallback callback) => _disposeCallbacks.add(callback);
 
-  // ---- teardown ----------------------------------------------------------
-
-  void _cleanupDependencies() {
-    for (final dependency in _dependencies) {
-      dependency._dependents.remove(this);
-    }
-    _dependencies.clear();
-  }
+  // ---- teardown ------------------------------------------------------------
 
   void _runDisposeCallbacks() {
-    if (_initialized) {
-      container.observer?.didDisposeProvider(providerBase);
-    }
+    if (_initialized) container.observer?.didDisposeProvider(provider);
     for (final callback in List.of(_disposeCallbacks)) {
       callback();
     }
@@ -662,13 +831,12 @@ class _ManagerElement<T> implements Ref {
 
   void dispose() {
     if (_disposed) return;
-    _ttlTimer?.cancel();
-    _cleanupDependencies();
-    _runDisposeCallbacks();
-    _manualListeners.clear();
-    _dependents.clear();
-    _initialized = false;
     _disposed = true;
+    _disposeTracking();
+    _runDisposeCallbacks();
+    _listeners.clear();
+    _rebuildListeners.clear();
+    _initialized = false;
   }
 }
 
@@ -679,43 +847,61 @@ class _ManagerElement<T> implements Ref {
 /// Owns every provider's state. Usually created for you by [ProviderScope];
 /// create one manually in tests: `final container = ProviderContainer();`.
 class ProviderContainer {
-  final Map<ProviderBase<Object?>, _ManagerElement<Object?>> _elements = {};
+  final Map<ProviderBase<Object?>, _ProviderElement<Object?>> _elements = {};
   final ProviderObserver? observer;
-  final List<_ManagerElement<Object?>> _buildStack = [];
+  final List<_ProviderElement<Object?>> _buildStack = [];
   bool _disposed = false;
 
   ProviderContainer({this.observer});
 
-  _ManagerElement<T> _element<T>(ProviderBase<T> providerBase) {
+  _ProviderElement<T> _element<T>(ProviderBase<T> provider) {
     assert(!_disposed, 'ProviderContainer was already disposed.');
     return _elements.putIfAbsent(
-      providerBase,
-      () => _ManagerElement<T>(providerBase, this),
-    ) as _ManagerElement<T>;
+          provider,
+          () => _ProviderElement<T>(provider, this),
+        )
+        as _ProviderElement<T>;
   }
 
   /// Read a provider (creates it lazily). `container(p)` also works.
-  T get<T>(ProviderBase<T> providerBase) => _element(providerBase).value;
+  T get<T>(ProviderBase<T> provider) => _element(provider).value;
 
-  T call<T>(ProviderBase<T> providerBase) => get(providerBase);
+  T call<T>(ProviderBase<T> provider) => get(provider);
 
-  /// Await an [AsyncProvider]'s data, bypassing [AsyncValue] states.
-  Future<T> future<T>(AsyncProvider<T> providerBase) {
-    final element = _element(providerBase);
+  /// Write a [StateProvider] without re-running its creation body.
+  void set<T>(StateProvider<T> target, T value) {
+    final element = _element(target);
+    element._ensureBuilt();
+    element._setState(value);
+  }
+
+  /// Read-modify-write on a [StateProvider]. Returns the new value.
+  T mutate<T>(StateProvider<T> target, T Function(T current) transform) {
+    final element = _element(target);
+    final next = transform(element.value);
+    element._setState(next);
+    return next;
+  }
+
+  /// Await an async provider's data, bypassing [AsyncValue] states.
+  Future<T> future<T>(AsyncProviderBase<T> provider) {
+    final element = _element(provider);
     element._ensureBuilt();
     return element._pending! as Future<T>;
   }
 
   /// Force re-creation now and return the new value.
-  T refresh<T>(ProviderBase<T> providerBase) {
-    final element = _element(providerBase);
+  T refresh<T>(ProviderBase<T> provider) {
+    final element = _element(provider);
+    element._ensureBuilt();
     element._rebuild();
     return element.value;
   }
 
   /// Mark a provider — or every built instance of a family — as expired.
   /// Watched providers re-create immediately (async ones refetch with
-  /// stale-while-revalidate); unwatched ones re-create on next read.
+  /// stale-while-revalidate; [StateProvider]s reset); unwatched ones
+  /// re-create on next read.
   void invalidate(Object target) {
     switch (target) {
       case ProviderBase<Object?>():
@@ -752,18 +938,18 @@ class ProviderContainer {
     }
   }
 
-  /// Listen to changes. Returns an unsubscribe function.
+  /// Listen to value changes. Returns an unsubscribe function.
   VoidCallback listen<T>(
     ProviderBase<T> target,
     void Function(T previous, T next) listener,
   ) {
     final element = _element(target);
 
-    void wrapped(dynamic previous, dynamic next) =>
+    void wrapped(Object? previous, Object? next) =>
         listener(previous as T, next as T);
 
-    element._manualListeners.add(wrapped);
-    return () => element._manualListeners.remove(wrapped);
+    element._listeners.add(wrapped);
+    return () => element._listeners.remove(wrapped);
   }
 
   void dispose() {
@@ -808,8 +994,8 @@ class ProviderScope extends StatefulWidget {
   });
 
   static ProviderContainer containerOf(BuildContext context) {
-    final scope =
-        context.dependOnInheritedWidgetOfExactType<_InheritedProviderScope>();
+    final scope = context
+        .dependOnInheritedWidgetOfExactType<_InheritedProviderScope>();
     assert(
       scope != null,
       'No ProviderScope found. Wrap your app with ProviderScope.',
@@ -836,51 +1022,193 @@ class _ProviderScopeState extends State<ProviderScope> {
       _InheritedProviderScope(container: _container, child: widget.child);
 }
 
-final Expando<Map<ProviderBase<Object?>, VoidCallback>> _subscriptions =
-    Expando('managerSubscriptions');
+/// Marks an element dirty, deferring to the next frame if we are already
+/// inside the build phase (e.g. a write fired from a creation body).
+void _markDirty(Element element) {
+  if (!element.mounted) return;
+  if (SchedulerBinding.instance.schedulerPhase ==
+      SchedulerPhase.persistentCallbacks) {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (element.mounted) element.markNeedsBuild();
+    });
+  } else {
+    element.markNeedsBuild();
+  }
+}
 
-extension ManagerBuildContext on BuildContext {
-  /// Watch: read the value and rebuild this widget on every change —
-  /// including `notifyListeners()` from reactive providers and
-  /// [AsyncValue] transitions. Reads as a plain call: `context(p)`.
-  ///
-  /// ```dart
-  /// final counter = context(counterProvider);          // reactive object
-  /// final user    = context(userProvider);             // AsyncValue<User>
-  /// ```
-  T call<T>(ProviderBase<T> target) {
-    final container = ProviderScope.containerOf(this);
-    final element = this as Element;
+// ---- stateless consumer ----------------------------------------------------
 
-    final subs = _subscriptions[element] ??= {};
-    if (!subs.containsKey(target)) {
-      late final VoidCallback unsubscribe;
-      unsubscribe = container.listen<T>(target, (previous, next) {
-        if (element.mounted) {
-          element.markNeedsBuild();
-        } else {
-          unsubscribe();
-          _subscriptions[element]?.remove(target);
-        }
-      });
-      subs[target] = unsubscribe;
+/// A widget whose element *is* a [Ref]. Everything read with `context(p)`
+/// during [build] is watched implicitly; anything not read again on the next
+/// build is unsubscribed automatically.
+abstract class ConsumerWidget extends Widget {
+  const ConsumerWidget({super.key});
+
+  Widget build(BuildContext context);
+
+  @override
+  Element createElement() => _ConsumerElement(this);
+}
+
+/// Inline form: `ProviderConsumer(builder: (context) => ...)`.
+class ProviderConsumer extends ConsumerWidget {
+  final Widget Function(BuildContext context) builder;
+
+  const ProviderConsumer({super.key, required this.builder});
+
+  @override
+  Widget build(BuildContext context) => builder(context);
+}
+
+class _ConsumerElement extends ComponentElement with _RefNode {
+  _ConsumerElement(ConsumerWidget super.widget);
+
+  ProviderContainer? _container;
+  final List<VoidCallback> _disposeCallbacks = [];
+
+  @override
+  ProviderContainer get container =>
+      _container ??= ProviderScope.containerOf(this);
+
+  @override
+  void _onDependencyChanged() => _markDirty(this);
+
+  @override
+  void onDispose(VoidCallback callback) => _disposeCallbacks.add(callback);
+
+  @override
+  Widget build() {
+    _container = ProviderScope.containerOf(this);
+    _beginTracking();
+    try {
+      return (widget as ConsumerWidget).build(this);
+    } finally {
+      _endTracking();
     }
-    return container.get(target);
   }
 
-  /// One-shot read: no subscription, no rebuilds. For callbacks.
+  @override
+  void update(covariant ConsumerWidget newWidget) {
+    super.update(newWidget);
+    rebuild(force: true);
+  }
+
+  @override
+  void unmount() {
+    _disposeTracking();
+    for (final callback in List.of(_disposeCallbacks)) {
+      callback();
+    }
+    _disposeCallbacks.clear();
+    super.unmount();
+  }
+}
+
+// ---- stateful consumer -----------------------------------------------------
+
+/// [StatefulWidget] whose element is a [Ref]. Pair with [ConsumerState].
+abstract class ConsumerStatefulWidget extends StatefulWidget {
+  const ConsumerStatefulWidget({super.key});
+
+  @override
+  StatefulElement createElement() => _ConsumerStatefulElement(this);
+}
+
+abstract class ConsumerState<W extends ConsumerStatefulWidget>
+    extends State<W> {
+  /// The element, typed as a [Ref]. `context(p)` works too.
+  Ref get ref => context as Ref;
+}
+
+class _ConsumerStatefulElement extends StatefulElement with _RefNode {
+  _ConsumerStatefulElement(ConsumerStatefulWidget super.widget);
+
+  ProviderContainer? _container;
+  final List<VoidCallback> _disposeCallbacks = [];
+
+  @override
+  ProviderContainer get container =>
+      _container ??= ProviderScope.containerOf(this);
+
+  @override
+  void _onDependencyChanged() => _markDirty(this);
+
+  @override
+  void onDispose(VoidCallback callback) => _disposeCallbacks.add(callback);
+
+  @override
+  Widget build() {
+    _container = ProviderScope.containerOf(this);
+    _beginTracking();
+    try {
+      return super.build();
+    } finally {
+      _endTracking();
+    }
+  }
+
+  @override
+  void unmount() {
+    _disposeTracking();
+    for (final callback in List.of(_disposeCallbacks)) {
+      callback();
+    }
+    _disposeCallbacks.clear();
+    super.unmount();
+  }
+}
+
+// ---- BuildContext == Ref ---------------------------------------------------
+
+extension ManagerBuildContext on BuildContext {
+  /// This context as a [Ref]. Only consumer elements qualify.
+  Ref get ref {
+    final self = this;
+    assert(
+      self is Ref,
+      'context is not a Ref. Watching requires ProviderConsumer, '
+      'ConsumerWidget or ConsumerStatefulWidget. '
+      'For a one-shot read use context.get(provider).',
+    );
+    return self as Ref;
+  }
+
+  /// Watch: read the value and rebuild this widget on every change —
+  /// [StateProvider] writes and [AsyncValue] transitions included.
+  ///
+  /// ```dart
+  /// final mode = context(themeProvider);   // reactive value
+  /// final user = context(userProvider);    // AsyncValue<User>
+  /// ```
+  T call<T>(ProviderBase<T> target) => ref(target);
+
+  /// One-shot read: no subscription, no rebuilds. Works on any context.
   T get<T>(ProviderBase<T> target) =>
       ProviderScope.containerOf(this).get(target);
 
-  /// Await an [AsyncProvider]'s data. For callbacks and event handlers.
-  Future<T> future<T>(AsyncProvider<T> target) =>
+  /// Write a [StateProvider]. Untracked — safe inside callbacks and builds.
+  void set<T>(StateProvider<T> target, T value) =>
+      ProviderScope.containerOf(this).set(target, value);
+
+  /// Read-modify-write on a [StateProvider]. Returns the new value.
+  T mutate<T>(StateProvider<T> target, T Function(T current) transform) =>
+      ProviderScope.containerOf(this).mutate(target, transform);
+
+  /// Await an async provider's data. For callbacks; does not subscribe.
+  Future<T> future<T>(AsyncProviderBase<T> target) =>
       ProviderScope.containerOf(this).future(target);
 
-  /// Mark a provider or family as expired (refetch/re-create).
+  /// Mark a provider or family as expired (refetch / re-create / reset).
   void invalidate(Object target) =>
       ProviderScope.containerOf(this).invalidate(target);
 
   /// Force re-creation now and return the new value.
   T refresh<T>(ProviderBase<T> target) =>
       ProviderScope.containerOf(this).refresh(target);
+
+  /// Manual subscription you own and must cancel.
+  VoidCallback listen<T>(
+    ProviderBase<T> target,
+    void Function(T previous, T next) listener,
+  ) => ProviderScope.containerOf(this).listen(target, listener);
 }
