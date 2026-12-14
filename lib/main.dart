@@ -21,7 +21,9 @@ void main() {
 final apiProvider = provider((ref) => FakeApi());
 
 // 2. Reactive controller — any Listenable auto-wires, no wrapper types.
-final counterProvider = provider((ref) => CounterController(ref(apiProvider)));
+final counterProvider = provider.state(
+  (ref) => CounterController(ref(apiProvider)),
+);
 
 // 3. Async + cache: TTL 10s, stale-while-revalidate on by default.
 final quoteProvider = provider.future(
@@ -63,10 +65,12 @@ final class FakeApi {
 final class CounterController extends ChangeNotifier {
   final FakeApi api;
   int count = 0;
+  final counter = provider.state((f) => 0);
 
   CounterController(this.api);
 
   void increment() {
+    counter;
     count++;
     notifyListeners();
   }

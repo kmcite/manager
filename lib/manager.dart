@@ -374,6 +374,7 @@ final class Provider<T> extends ProviderBase<T> {
 
   @override
   T _init(_ProviderElement<T> element) => _create(element);
+
 }
 
 /// The only reactive primitive. Holds a value; writing it with [Ref.set] or
@@ -857,10 +858,9 @@ class ProviderContainer {
   _ProviderElement<T> _element<T>(ProviderBase<T> provider) {
     assert(!_disposed, 'ProviderContainer was already disposed.');
     return _elements.putIfAbsent(
-          provider,
-          () => _ProviderElement<T>(provider, this),
-        )
-        as _ProviderElement<T>;
+      provider,
+      () => _ProviderElement<T>(provider, this),
+    ) as _ProviderElement<T>;
   }
 
   /// Read a provider (creates it lazily). `container(p)` also works.

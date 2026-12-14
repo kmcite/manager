@@ -1,16 +1,17 @@
 # Manager
 
-Reactive dependency injection with built-in caching for Flutter.
+Reactive dependency injection for Flutter, with `AsyncValue` caching for
+futures and streams built in.
 
 One concept — a `provider` — covers your entire object graph:
 
 ```dart
-final api     = provider((ref) => Api());                    // singleton
-final counter = provider((ref) => CounterController());      // reactive
-final user    = provider.async((ref) => ref(api).me(),
-                    ttl: Duration(minutes: 5));              // cached async
+final api     = provider((ref) => Api());                        // inert singleton
+final filter  = provider.state((ref) => Filter.today());          // reactive value
+final me      = provider.future((ref) => ref(api).me());          // async, AsyncValue<T>
+final ticks   = provider.stream((ref) => ref(api).events());       // live, AsyncValue<T>
 final post    = provider.asyncFamily((ref, int id) =>
-                    ref(api).post(id));                      // per-argument
+                    ref(api).post(id));                           // per-argument
 ```
 
 No code generation. No reflection. No runtime registration. No wrapper
@@ -26,15 +27,17 @@ that does the intersection elegantly:
 
 - **DI**: lazy singletons, constructor injection, cycle detection with a
   readable resolution path, observer hooks.
-- **Reactivity without wrappers**: if a provider creates a `Listenable`
-  (`ChangeNotifier`, `ValueNotifier`, your own), every `notifyListeners()`
-  reaches its watchers automatically. Plain values stay plain.
-- **Caching built in**: TTL expiry, stale-while-revalidate, per-argument
-  families, manual `invalidate`/`refresh`/`evict` — no separate query
+- **One reactive primitive**: `StateProvider`, written through `ref.set` /
+  `ref.mutate`. Nothing else notifies on its own — a plain `provider` is
+  inert and only re-runs when invalidated or when a dependency changes.
+- **Async built in**: `provider.future` / `provider.stream` give you an
+  `AsyncValue<T>` with `loading / data / error` states, stale-while-revalidate
+  by default, and errors that keep serving the last good value.
+- **Families**: `provider.family`, `.stateFamily`, `.asyncFamily`,
+  `.streamFamily` — one cached instance per argument, no separate query
   package.
 - **Sync and async, same API**: `context(p)` gives you the value; for async
-  providers it gives an `AsyncValue<T>` with `loading / data / error`
-  states that carry the previous value across refetches.
+  providers it gives an `AsyncValue<T>`.
 
 ---
 
@@ -61,8 +64,8 @@ Everything is callable — the API reads like plain function application.
 
 ```dart
 // In widgets
-final counter = context(counterProvider);   // watch: rebuilds on change
-final api     = context.get(apiProvider);   // read once, no rebuilds
+final filterValue = context(filterProvider);   // watch: rebuilds on change
+final api         = context.get(apiProvider);   // read once, no rebuilds
 
 // In other providers
 final repo = provider((ref) => Repo(ref(api)));     // watch dependency
@@ -70,21 +73,40 @@ final peek = provider((ref) => ref.get(other));     // untracked read
 
 // In tests — no widgets needed
 final container = ProviderContainer();
-expect(container(counterProvider).count, 0);
+expect(container(filterProvider), Filter.today());
 ```
 
 `context(p)` subscribes the widget exactly once (idempotent per build) and
-rebuilds it on every change — including internal `notifyListeners()` calls.
+rebuilds it whenever the provider's value changes.
 
 ---
 
-## Async + caching
+## Reactivity
+
+`Provider` is inert: its creation body runs once and never notifies on its
+own. `StateProvider` is the only thing that notifies without re-creating:
 
 ```dart
-final quoteProvider = provider.async(
+final counter = provider.state((ref) => 0);
+
+context.set(counter, 5);                 // replace the value
+context.mutate(counter, (n) => n + 1);   // read-modify-write
+
+final count = context(counter);          // watches, rebuilds on every set/mutate
+```
+
+Invalidating a `StateProvider` re-runs its creation body and resets it to
+its initial value; invalidating a plain `Provider` just re-creates it if
+something is watching (see [Invalidation](#invalidation)).
+
+---
+
+## Async values
+
+```dart
+final quoteProvider = provider.future(
   (ref) => ref(apiProvider).fetchQuote(),
-  ttl: const Duration(seconds: 30),        // fresh for 30s
-  staleWhileRevalidate: true,              // default
+  staleWhileRevalidate: true,        // default
 );
 ```
 
@@ -100,9 +122,7 @@ quote.when(
 
 Cache semantics:
 
-- **TTL**: after `ttl` the value expires. Watched providers refetch
-  immediately; unwatched ones refetch lazily on next read.
-- **Stale-while-revalidate** (default): an expired or invalidated value
+- **Stale-while-revalidate** (default): an invalidated or refreshed value
   keeps being served as `AsyncData(value, isRefreshing: true)` while the
   refetch runs — the UI never flashes a spinner over data it already has.
   Set `staleWhileRevalidate: false` to get `AsyncLoading(previous: ...)`
@@ -110,11 +130,15 @@ Cache semantics:
 - **Errors keep data**: `AsyncError` carries the last good value in
   `valueOrNull`, so a failed refresh doesn't blank your screen.
 
+`provider.stream` works the same way, but re-fetches by subscribing to a
+`Stream<T>`; every emission becomes `AsyncData`, and the subscription is
+cancelled on re-creation and on dispose.
+
 Awaiting instead of watching:
 
 ```dart
 // Inside another provider
-final profile = provider.async((ref) async {
+final profile = provider.future((ref) async {
   final user = await ref.future(userProvider);
   return ref(api).profileOf(user.id);
 });
@@ -122,6 +146,10 @@ final profile = provider.async((ref) async {
 // In a callback
 final user = await context.future(userProvider);
 ```
+
+`ref.future` / `context.future` watch the provider's *build identity*, not
+its value — they resolve once per creation, not on every `loading -> data`
+transition.
 
 ---
 
@@ -133,11 +161,13 @@ with `==`, so records make great compound keys.
 ```dart
 final postProvider = provider.asyncFamily(
   (ref, int id) => ref(api).fetchPost(id),
-  ttl: const Duration(minutes: 1),
 );
 
 final post = context(postProvider(42));    // AsyncValue<Post> for id 42
 ```
+
+The same pattern applies to `provider.family` (plain), `provider.stateFamily`
+(reactive), and `provider.streamFamily` (live).
 
 ---
 
@@ -164,8 +194,6 @@ final socket = provider((ref) {
 });
 ```
 
-`ChangeNotifier`s created by providers are disposed automatically.
-
 ---
 
 ## Observability
@@ -187,6 +215,8 @@ Circular dependencies fail fast with the full resolution path:
 ```
 CircularDependencyException: circular dependency detected!
   Resolution path: Provider<A> -> Provider<B> -> Provider<A>
+  Fix: break the loop with ref.get (untracked read) or a callback
+  instead of ref(...) inside the creation body.
 ```
 
 ---
@@ -196,7 +226,7 @@ CircularDependencyException: circular dependency detected!
 Manager encourages a simple layered graph — dependencies flow downward:
 
 ```
-Widget ──watch──▶ Controller (Listenable)
+Widget ──watch──▶ Controller (StateProvider)
                       │
                       ▼
                   Repository ──▶ Service
@@ -214,15 +244,23 @@ Widget ──watch──▶ Controller (Listenable)
 
 | | |
 | --- | --- |
-| `provider((ref) => T)` | lazy singleton, auto-reactive if `Listenable` |
-| `provider.async((ref) => Future<T>)` | cached async, `AsyncValue<T>` |
+| `provider((ref) => T)` | lazy singleton, inert |
+| `provider.state((ref) => T)` | reactive value, written via `ref.set`/`ref.mutate` |
+| `provider.future((ref) => Future<T>)` | one-shot async, `AsyncValue<T>` |
+| `provider.stream((ref) => Stream<T>)` | live async, `AsyncValue<T>` |
 | `provider.family((ref, A) => T)` | instance per argument |
+| `provider.stateFamily((ref, A) => T)` | reactive instance per argument |
 | `provider.asyncFamily((ref, A) => Future<T>)` | cache entry per argument |
+| `provider.streamFamily((ref, A) => Stream<T>)` | subscription per argument |
 | `context(p)` / `ref(p)` | watch |
 | `context.get(p)` / `ref.get(p)` | read once |
 | `context.future(p)` / `ref.future(p)` | await async data |
+| `context.set(p, v)` / `ref.set(p, v)` | write a `StateProvider` |
+| `context.mutate(p, fn)` / `ref.mutate(p, fn)` | read-modify-write a `StateProvider` |
 | `context.invalidate(p)` | expire (provider or family) |
 | `context.refresh(p)` | re-create now |
 | `container.evict(p)` | dispose & forget |
 | `ref.onDispose(cb)` | cleanup hook |
-| `ref.listen(p, cb)` | manual subscription |
+| `ref.listen(p, cb)` / `context.listen(p, cb)` | manual subscription |
+</content>
+</invoke>
